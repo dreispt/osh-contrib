@@ -99,6 +99,16 @@ Compatibility notes:
   `--docker-import` optionally restore the converted SQL into a
   throwaway `postgres:<to>` container (verify / leave running).
 
+### Future Osh dependency cleanup
+
+- When updating the minimum supported Osh version, check for
+  `osh.db.dump_database` and `osh.backup_archive.write_odoo_zip`. Once
+  both are available, replace the local `_dump_db` and ZIP assembly in
+  `_write_zip` with imports. Keep destination preflight, `--force`,
+  atomic publication, manifest target stamping, and SQL conversion in
+  the plugin. Until then, keep the local implementations for older Osh
+  releases.
+
 ## Alternatives considered
 
 - **`pg_dump -Fc` custom format as intermediate** — rejected:
