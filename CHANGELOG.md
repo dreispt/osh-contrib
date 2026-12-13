@@ -8,16 +8,23 @@ mirrors the `osh` version it is tested against (see
 
 ## Unreleased
 
+## v2.1.1 — 2026-12-13
+
 ### Added
 
-- `osh db dump-convert` converts PostgreSQL dumps between server major
-  versions — from a backup zip, a plain SQL file, stdin (`-`), or a
-  project database (`--from-db`, the default inside a project). It now
-  delegates the conversion to the `pgdump-convert` package (install it
-  with `pipx inject osh "pgdump-convert @ git+https://github.com/OdooEssentials/pgdump-convert.git"`),
-  fails fast when the in-container restore reports SQL errors
-  (`--allow-restore-errors` overrides), and writes the zip to stdout
-  with `-` as the output.
+- `osh db dump-convert` packages a dump for an older PostgreSQL version
+  as an Odoo ZIP. It accepts an Odoo backup, plain or gzip-compressed
+  SQL (including stdin), or a database in the current Osh project.
+- Use `--output PATH` to choose the destination or `--output -` to
+  stream the ZIP to stdout. Existing files are preserved unless
+  `--force` is passed.
+- Database exports can include the filestore through the project
+  runtime. If `--filestore` is requested and the files are unavailable,
+  conversion fails instead of producing an incomplete backup.
+- Optional Docker verification checks the server major version and
+  restores only the converted SQL. The restore stops at the first SQL
+  error unless `--allow-restore-errors` is passed. These modes require
+  a `pgdump-convert` revision with server-major verification support.
 
 ### Changed
 
