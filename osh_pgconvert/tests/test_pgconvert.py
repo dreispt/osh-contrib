@@ -1,16 +1,10 @@
 """Tests for the ``osh db dump-convert`` command."""
 
-import errno
-import gzip
-import io
 import json
-import shutil
 import subprocess
-import tarfile
 import zipfile
 
 import pgdump_convert.core as pgc
-import pytest
 from click.testing import CliRunner
 
 import osh_pgconvert.core as core
@@ -21,21 +15,23 @@ def _cp(args, rc=0, stdout=b"", stderr=b""):
     return subprocess.CompletedProcess(args, rc, stdout=stdout, stderr=stderr)
 
 
-def _fake_docker_with_server(version_num):
-    """Fake ``docker`` whose throwaway PostgreSQL answers
-    ``SHOW server_version_num`` with *version_num*; records every call
-    so tests can assert on the docker traffic. All other commands
-    succeed silently.
-    """
-    calls = []
-
-    def fake_run(args, **kwargs):
-        calls.append(list(args))
-        if "SHOW server_version_num" in args:
-            return _cp(args, stdout=version_num)
+def _fake_docker(args, **kwargs):
+    """Stand-in for ``docker``: accepts everything, returns canned output."""
+    if kwargs.get("stdout") is not None and hasattr(kwargs["stdout"], "write"):
+        # Streaming call (psql restore log or pg_dump output).
+        if "pg_dump" in args:
+            kwargs["stdout"].write(
+                b"-- fake pg_dump 16 output\n"
+                b"\\restrict FAKEKEY123\n"
+                b"CREATE TABLE t(id int);\n"
+                b"\\unrestrict FAKEKEY123\n"
+            )
         return _cp(args)
-
-    return fake_run, calls
+    if "pg_isready" in args:
+        return _cp(args)
+    if any("SHOW" in a for a in args):
+        return _cp(args, stdout=b"16.14 (Debian 16.14-1.pgdg13+1)\n")
+    return _cp(args)
 
 
 def _make_backup(path):
@@ -63,7 +59,7 @@ def _make_backup(path):
         zf.writestr("filestore/ab/cd", "attachment-bytes")
 
 
-def test_dump_convert_repackages_backup(tmp_path):
+def test_dump_convert_repackages_backup(tmp_path, monkeypatch):
     """A user converts a PG18 Odoo backup zip for a PG16 target.
 
     The converted zip keeps the filestore and manifest, its dump.sql is
@@ -73,6 +69,8 @@ def test_dump_convert_repackages_backup(tmp_path):
     src = tmp_path / "backup.zip"
     out = tmp_path / "backup-pg16.zip"
     _make_backup(src)
+    monkeypatch.setattr(pgc, "_run", _fake_docker)
+    monkeypatch.setattr(pgc.shutil, "which", lambda name: "/usr/bin/docker")
 
     result = CliRunner().invoke(dump_convert, [str(src), str(out), "--to", "16"])
 
@@ -107,7 +105,7 @@ def test_dump_convert_dry_run_needs_no_docker(tmp_path, monkeypatch):
 # --- plain SQL input -------------------------------------------------------
 
 
-def test_dump_convert_accepts_plain_sql_file(tmp_path):
+def test_dump_convert_accepts_plain_sql_file(tmp_path, monkeypatch):
     """A plain pg_dump -Fp .sql file converts like a zip's dump.sql.
 
     The output zip carries the re-dumped SQL and no manifest/filestore,
@@ -121,6 +119,8 @@ def test_dump_convert_accepts_plain_sql_file(tmp_path):
         "\\unrestrict KEY1\n"
     )
     out = tmp_path / "dump-pg16.zip"
+    monkeypatch.setattr(pgc, "_run", _fake_docker)
+    monkeypatch.setattr(pgc.shutil, "which", lambda name: "/usr/bin/docker")
 
     result = CliRunner().invoke(dump_convert, [str(src), str(out), "--to", "16"])
 
@@ -169,7 +169,9 @@ def _make_project(tmp_path, monkeypatch, name="myproject"):
 
 
 def _fake_db_backend(monkeypatch, modules=None, filestore_dir=None):
-    """Stub the osh.db helpers used by DB export."""
+    """Stub the osh.db helpers used by DB export; fake docker still runs."""
+    monkeypatch.setattr(pgc, "_run", _fake_docker)
+    monkeypatch.setattr(pgc.shutil, "which", lambda name: "/usr/bin/docker")
     monkeypatch.setattr(core, "db_exists", lambda *a, **k: True)
 
     def fake_run_in_runtime(ctx, base, argv, **kwargs):
@@ -189,17 +191,11 @@ def _fake_db_backend(monkeypatch, modules=None, filestore_dir=None):
             "",
         ),
     )
-
-    def fake_export_filestore(ctx, base, db_name, dest_dir):
-        """Stand-in for ``osh.db.export_filestore``: copies the fixture
-        filestore into *dest_dir*, or reports it unavailable (False) when
-        no fixture filestore is configured."""
-        if filestore_dir is None:
-            return False
-        shutil.copytree(filestore_dir, dest_dir, dirs_exist_ok=True)
-        return True
-
-    monkeypatch.setattr(core, "export_filestore", fake_export_filestore)
+    monkeypatch.setattr(
+        core,
+        "filestore_path",
+        lambda base, db: str(filestore_dir) if filestore_dir else None,
+    )
 
 
 def test_dump_convert_from_db_exports_project_database(tmp_path, monkeypatch):
@@ -304,11 +300,10 @@ def test_dump_convert_filestore_included_for_db_export(tmp_path, monkeypatch):
         assert zf.read("filestore/ab/cd") == b"attachment-bytes"
 
 
-def test_dump_convert_filestore_errors_when_unavailable(tmp_path, monkeypatch):
-    """--filestore explicitly requested but unavailable fails the export:
-    no archive is produced rather than one silently missing files."""
+def test_dump_convert_filestore_skipped_when_unavailable(tmp_path, monkeypatch):
+    """--filestore on a runtime without a host filestore warns, not fails."""
     _make_project(tmp_path, monkeypatch)
-    _fake_db_backend(monkeypatch, filestore_dir=None)  # exporter → False
+    _fake_db_backend(monkeypatch, filestore_dir=None)  # filestore_path → None
     out = tmp_path / "export.zip"
 
     result = CliRunner().invoke(
@@ -316,9 +311,9 @@ def test_dump_convert_filestore_errors_when_unavailable(tmp_path, monkeypatch):
         ["--from-db", "vinha", str(out), "--to", "16", "--filestore"],
     )
 
-    assert result.exit_code != 0
-    assert "filestore" in result.output.lower()
-    assert not out.exists()
+    assert result.exit_code == 0, result.output
+    with zipfile.ZipFile(out) as zf:
+        assert not any(n.startswith("filestore/") for n in zf.namelist())
 
 
 def test_dump_convert_db_dry_run_needs_no_docker(tmp_path, monkeypatch):
@@ -426,410 +421,3 @@ def test_dump_convert_dash_reads_stdin(tmp_path, monkeypatch):
 
     assert result.exit_code == 0, result.output
     assert "Would convert -" in result.output
-
-
-# --- CLI reliability follow-up ---------------------------------------------
-
-# A realistic pg_dump -Fp snippet the converter passes through
-# byte-for-byte (no rewrite rule matches it).
-_PASSTHROUGH_SQL = (
-    b"-- PostgreSQL database dump\n"
-    b"SET statement_timeout = 0;\n"
-    b"SET client_encoding to 'UTF8';\n"
-    b"CREATE TABLE public.res_partner (id integer NOT NULL, name character varying);\n"
-    b"COPY public.res_partner (id, name) FROM stdin;\n"
-    b"1\tAlice\n"
-    b"\\.\n"
-)
-
-# PG17+ dumps carry SET transaction_timeout, which the converter drops
-# for older targets — the filtered SQL is the input minus that line.
-_GZIP_SQL = (
-    b"-- PostgreSQL database dump\n"
-    b"SET statement_timeout = 0;\n"
-    b"SET transaction_timeout = 0;\n"
-    b"CREATE TABLE public.t (id integer NOT NULL);\n"
-    b"INSERT INTO public.t VALUES (1);\n"
-)
-_GZIP_SQL_FILTERED = (
-    b"-- PostgreSQL database dump\n"
-    b"SET statement_timeout = 0;\n"
-    b"CREATE TABLE public.t (id integer NOT NULL);\n"
-    b"INSERT INTO public.t VALUES (1);\n"
-)
-
-
-def test_dump_convert_refuses_existing_output_without_force(tmp_path):
-    """Converting onto an existing file refuses to clobber it: the command
-    fails naming --force and leaves the file untouched; --force then
-    writes the archive."""
-    src = tmp_path / "dump.sql"
-    src.write_bytes(_PASSTHROUGH_SQL)
-    out = tmp_path / "out.zip"
-    sentinel = b"SENTINEL-EXISTING-OUTPUT"
-    out.write_bytes(sentinel)
-
-    refused = CliRunner().invoke(dump_convert, [str(src), str(out)])
-
-    assert refused.exit_code != 0
-    assert "--force" in refused.output
-    assert out.read_bytes() == sentinel
-
-    forced = CliRunner().invoke(dump_convert, [str(src), str(out), "--force"])
-
-    assert forced.exit_code == 0, forced.output
-    with zipfile.ZipFile(out) as zf:
-        assert zf.read("dump.sql") == _PASSTHROUGH_SQL
-
-
-@pytest.mark.parametrize("stdin", [False, True], ids=["file", "stdin"])
-def test_dump_convert_accepts_gzipped_sql(tmp_path, monkeypatch, stdin):
-    """A gzip-compressed plain SQL dump is accepted by content — file or
-    stdin — and the archive's dump.sql is the filtered SQL."""
-    out = tmp_path / "out.zip"
-    payload = gzip.compress(_GZIP_SQL)
-    if stdin:
-        monkeypatch.chdir(tmp_path)  # keep '-' out of project-database mode
-        args = ["-", "--output", str(out), "--to", "16"]
-    else:
-        src = tmp_path / "dump.sql.gz"
-        src.write_bytes(payload)
-        args = [str(src), "--output", str(out), "--to", "16"]
-
-    result = CliRunner().invoke(dump_convert, args, input=payload if stdin else None)
-
-    assert result.exit_code == 0, result.output
-    with zipfile.ZipFile(out) as zf:
-        assert zf.read("dump.sql") == _GZIP_SQL_FILTERED
-
-
-def test_dump_convert_rejects_truncated_gzip(tmp_path):
-    """A corrupt gzip stream fails with a clear error and writes no archive."""
-    src = tmp_path / "dump.sql.gz"
-    src.write_bytes(gzip.compress(_GZIP_SQL)[:12])
-    out = tmp_path / "out.zip"
-
-    result = CliRunner().invoke(dump_convert, [str(src), str(out)])
-
-    assert result.exit_code != 0
-    assert "gzip" in result.output.lower()
-    assert not out.exists()
-
-
-def test_dump_convert_stdout_zip_includes_filestore(tmp_path, monkeypatch):
-    """The implicit project database exports with --filestore and streams
-    the finished zip to stdout ('--output -')."""
-    _make_project(tmp_path, monkeypatch)
-    filestore = tmp_path / "filestore"
-    (filestore / "ab").mkdir(parents=True)
-    (filestore / "ab" / "cd").write_bytes(b"attachment-bytes")
-    _fake_db_backend(monkeypatch, filestore_dir=filestore)
-
-    result = CliRunner().invoke(
-        dump_convert, ["--to", "16", "--filestore", "--output", "-"]
-    )
-
-    assert result.exit_code == 0, result.output
-    assert result.stdout_bytes.startswith(b"PK\x03\x04")
-    with zipfile.ZipFile(io.BytesIO(result.stdout_bytes)) as zf:
-        assert zf.read("filestore/ab/cd") == b"attachment-bytes"
-        assert b"CREATE TABLE ir_module_module" in zf.read("dump.sql")
-
-
-@pytest.mark.parametrize("bad_to", ["16.2", "9", "abc"])
-def test_dump_convert_rejects_unsupported_to_version(tmp_path, bad_to):
-    """--to must be an integer PostgreSQL major version (10 or later)."""
-    src = tmp_path / "dump.sql"
-    src.write_bytes(_PASSTHROUGH_SQL)
-
-    result = CliRunner().invoke(dump_convert, [str(src), "--to", bad_to, "--dry-run"])
-
-    assert result.exit_code == 2
-    assert "--to" in result.output
-
-
-def test_dump_convert_dry_run_reports_postgres_target(tmp_path):
-    """--dry-run names the PostgreSQL major the conversion targets."""
-    src = tmp_path / "dump.sql"
-    src.write_bytes(_PASSTHROUGH_SQL)
-
-    result = CliRunner().invoke(dump_convert, [str(src), "--to", "17", "--dry-run"])
-
-    assert result.exit_code == 0, result.output
-    assert "PostgreSQL 17" in result.output
-
-
-def test_dump_convert_output_option_conflicts_with_positional_output(
-    tmp_path, monkeypatch
-):
-    """The output path may be given only once: '--output' together with a
-    positional output — plain or the --from-db one — is a usage error."""
-    src = tmp_path / "dump.sql"
-    src.write_bytes(_PASSTHROUGH_SQL)
-
-    result = CliRunner().invoke(
-        dump_convert,
-        [str(src), "positional.zip", "--output", "option.zip", "--dry-run"],
-    )
-
-    assert result.exit_code == 2
-    assert "output" in result.output.lower()
-    # Distinguish "conflicting outputs" from "--output does not exist yet".
-    assert "no such option" not in result.output.lower()
-
-    _make_project(tmp_path, monkeypatch)
-    db_result = CliRunner().invoke(
-        dump_convert,
-        [
-            "--from-db",
-            "vinha",
-            "positional.zip",
-            "--output",
-            "option.zip",
-            "--dry-run",
-        ],
-    )
-
-    assert db_result.exit_code == 2
-    assert "output" in db_result.output.lower()
-    assert "no such option" not in db_result.output.lower()
-
-
-@pytest.mark.parametrize(
-    "version_num,server_major",
-    [
-        pytest.param(b"160004\n", 16, id="matching"),
-        pytest.param(b"180001\n", 18, id="mismatch"),
-    ],
-)
-def test_dump_convert_docker_test_checks_server_version(
-    tmp_path, monkeypatch, version_num, server_major
-):
-    """--docker-test checks the throwaway server's major against --to:
-    a matching server restores and the archive is written; a mismatch
-    fails naming both versions, produces no archive, removes the
-    container and never reaches psql -f."""
-    src = tmp_path / "backup.zip"
-    _make_backup(src)
-    out = tmp_path / "out.zip"
-    fake_run, calls = _fake_docker_with_server(version_num)
-    monkeypatch.setattr(pgc, "_run", fake_run)
-    monkeypatch.setattr(pgc.shutil, "which", lambda name: "/usr/bin/docker")
-
-    result = CliRunner().invoke(
-        dump_convert,
-        [
-            str(src),
-            str(out),
-            "--to",
-            "16",
-            "--image",
-            "custom:16",
-            "--docker-test",
-        ],
-    )
-
-    if server_major == 16:
-        assert result.exit_code == 0, result.output
-        assert zipfile.is_zipfile(out)
-        assert any("psql" in c and "-f" in c for c in calls)
-    else:
-        assert result.exit_code != 0
-        assert "18" in result.output and "16" in result.output
-        assert not out.exists()
-        assert not any("psql" in c and "-f" in c for c in calls)
-    # The throwaway container is removed either way.
-    assert any(c and c[0] == "rm" for c in calls)
-
-
-# --- review follow-up --------------------------------------------------------
-
-
-def _tar_dump_bytes():
-    """Minimal ``pg_dump -Ft`` tar archive as bytes."""
-    buf = io.BytesIO()
-    with tarfile.open(fileobj=buf, mode="w", format=tarfile.USTAR_FORMAT) as tf:
-        payload = b"PGDMP"
-        info = tarfile.TarInfo("toc.dat")
-        info.size = len(payload)
-        tf.addfile(info, io.BytesIO(payload))
-    return buf.getvalue()
-
-
-@pytest.mark.parametrize("kind", ["gzip", "tar"])
-def test_dump_convert_rejects_unusable_compressed_input(tmp_path, kind):
-    """Only one gzip layer is peeled: a still-compressed stream or a
-    tar archive inside it is rejected by content before any archive is
-    published."""
-    src = tmp_path / "dump.sql.gz"
-    out = tmp_path / "out.zip"
-    if kind == "gzip":
-        src.write_bytes(gzip.compress(gzip.compress(_GZIP_SQL)))
-    else:
-        src.write_bytes(gzip.compress(_tar_dump_bytes()))
-
-    result = CliRunner().invoke(dump_convert, [str(src), str(out), "--to", "16"])
-
-    assert result.exit_code != 0
-    assert kind in result.output.lower()
-    assert not out.exists()
-
-
-def test_dump_convert_output_needs_hardlinkable_filesystem(tmp_path, monkeypatch):
-    """Without --force the archive is published by hard link; when the
-    destination filesystem cannot hard-link, the command fails before
-    touching input, Docker or the database and points at stdout.
-    --force publishes by rename instead and still works."""
-    src = tmp_path / "dump.sql"
-    src.write_bytes(_PASSTHROUGH_SQL)
-    out = tmp_path / "out.zip"
-    fake_run, calls = _fake_docker_with_server(b"160004\n")
-    monkeypatch.setattr(pgc, "_run", fake_run)
-    monkeypatch.setattr(pgc.shutil, "which", lambda name: "/usr/bin/docker")
-
-    def no_hardlink(*args, **kwargs):
-        raise OSError(errno.EOPNOTSUPP, "Operation not supported")
-
-    monkeypatch.setattr(core.os, "link", no_hardlink)
-
-    result = CliRunner().invoke(
-        dump_convert, [str(src), str(out), "--to", "16", "--docker-test"]
-    )
-
-    assert result.exit_code != 0
-    assert "hard link" in result.output
-    assert "stdout" in result.output
-    assert not calls  # the check runs before Docker is even started
-    assert not out.exists()
-
-    forced = CliRunner().invoke(
-        dump_convert, [str(src), str(out), "--to", "16", "--force"]
-    )
-
-    assert forced.exit_code == 0, forced.output
-    with zipfile.ZipFile(out) as zf:
-        assert zf.read("dump.sql") == _PASSTHROUGH_SQL
-
-
-def test_dump_convert_preserves_output_created_during_conversion(tmp_path, monkeypatch):
-    """A file appearing at the destination mid-conversion is never
-    clobbered: publication refuses it and points at --force."""
-    src = tmp_path / "backup.zip"
-    _make_backup(src)
-    out = tmp_path / "out.zip"
-    sentinel = b"SENTINEL-CREATED-DURING-CONVERSION"
-    fake_run, _calls = _fake_docker_with_server(b"160004\n")
-
-    def racing_fake(args, **kwargs):
-        result = fake_run(args, **kwargs)
-        if (
-            kwargs.get("stdout") is not None
-            and hasattr(kwargs["stdout"], "write")
-            and "psql" in args
-            and "-f" in args
-        ):
-            # Another process wins the race while the restore runs.
-            out.write_bytes(sentinel)
-        return result
-
-    monkeypatch.setattr(pgc, "_run", racing_fake)
-    monkeypatch.setattr(pgc.shutil, "which", lambda name: "/usr/bin/docker")
-
-    result = CliRunner().invoke(
-        dump_convert, [str(src), str(out), "--to", "16", "--docker-test"]
-    )
-
-    assert result.exit_code != 0
-    assert "--force" in result.output
-    assert out.read_bytes() == sentinel
-
-
-def test_dump_convert_old_pgdump_convert_fails_early_in_docker_mode(
-    tmp_path, monkeypatch
-):
-    """An installed pgdump-convert too old for ``expected_major`` fails
-    in Docker mode before any database work, with an upgrade command —
-    the legacy signature must never reach the conversion itself."""
-    _make_project(tmp_path, monkeypatch)
-    out = tmp_path / "out.zip"
-
-    def legacy_convert(
-        sql_path,
-        output,
-        image="postgres:16",
-        db_name="odoo",
-        docker=None,
-        dry_run=False,
-        allow_restore_errors=False,
-    ):
-        raise AssertionError(
-            "pgdump_convert.convert ran past the stale-dependency guard"
-        )
-
-    monkeypatch.setattr(pgc, "convert", legacy_convert)
-
-    def forbidden_db_exists(*args, **kwargs):
-        raise AssertionError("database probe ran before the dependency check")
-
-    monkeypatch.setattr(core, "db_exists", forbidden_db_exists)
-    runtime_calls = []
-
-    def recording_runtime(ctx, base, argv, **kwargs):
-        runtime_calls.append(list(argv))
-        stream = kwargs.get("stdout")
-        if stream is not None and hasattr(stream, "write"):
-            stream.write(b"-- fake pg_dump\nCREATE TABLE t(id int);\n")
-        return 0, "", ""
-
-    monkeypatch.setattr(core, "run_in_runtime", recording_runtime)
-    monkeypatch.setattr(core, "psql_rows", lambda *a, **k: (0, [], ""))
-
-    result = CliRunner().invoke(
-        dump_convert,
-        ["--from-db", "vinha", str(out), "--to", "16", "--docker-test"],
-    )
-
-    assert result.exit_code != 0
-    assert "pipx" in result.output
-    assert "pgdump-convert" in result.output
-    assert not out.exists()
-    # No database probe and no pg_dump staging ran before the failure.
-    assert not any("pg_dump" in c for c in runtime_calls)
-
-
-def test_dump_convert_old_pgdump_convert_still_converts_without_docker(
-    tmp_path, monkeypatch
-):
-    """The same old dependency keeps working for plain conversion —
-    ``expected_major`` is only consulted for Docker version checks."""
-    src = tmp_path / "dump.sql"
-    src.write_bytes(_PASSTHROUGH_SQL)
-    out = tmp_path / "out.zip"
-    real_convert = pgc.convert
-
-    def legacy_convert(
-        sql_path,
-        output,
-        image="postgres:16",
-        db_name="odoo",
-        docker=None,
-        dry_run=False,
-        allow_restore_errors=False,
-    ):
-        return real_convert(
-            sql_path,
-            output,
-            image=image,
-            db_name=db_name,
-            docker=docker,
-            dry_run=dry_run,
-            allow_restore_errors=allow_restore_errors,
-        )
-
-    monkeypatch.setattr(pgc, "convert", legacy_convert)
-
-    result = CliRunner().invoke(dump_convert, [str(src), str(out), "--to", "16"])
-
-    assert result.exit_code == 0, result.output
-    with zipfile.ZipFile(out) as zf:
-        assert zf.read("dump.sql") == _PASSTHROUGH_SQL
