@@ -147,6 +147,12 @@ This supersedes the earlier host-only filestore and output behavior.
   before releasing the plugin. With an older installed dependency, fail
   early in Docker mode with an upgrade command; conversion without Docker
   continues to work. Dry-run does not require the dependency.
+- CI tests against the released Osh 2.1.1, without waiting for Osh
+  2.2.0. Plugin tests exercise Docker delegation at the converter's
+  public API: forward the expected major, publish only on success,
+  and propagate restore errors. The standalone suite owns server
+  probing, restore, and container cleanup tests. Non-Docker plugin
+  tests still run the installed converter, including an older version.
 - File and database conversion share scratch-directory and publication
   preflight setup. Source staging stays separate. Preserve the older
   converter guard and the final race-safe publication check.

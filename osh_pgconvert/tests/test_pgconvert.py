@@ -5,37 +5,17 @@ import gzip
 import io
 import json
 import shutil
-import subprocess
 import tarfile
 import zipfile
+from pathlib import Path
 
+import click
 import pgdump_convert.core as pgc
 import pytest
 from click.testing import CliRunner
 
 import osh_pgconvert.core as core
 from osh_pgconvert.commands import dump_convert
-
-
-def _cp(args, rc=0, stdout=b"", stderr=b""):
-    return subprocess.CompletedProcess(args, rc, stdout=stdout, stderr=stderr)
-
-
-def _fake_docker_with_server(version_num):
-    """Fake ``docker`` whose throwaway PostgreSQL answers
-    ``SHOW server_version_num`` with *version_num*; records every call
-    so tests can assert on the docker traffic. All other commands
-    succeed silently.
-    """
-    calls = []
-
-    def fake_run(args, **kwargs):
-        calls.append(list(args))
-        if "SHOW server_version_num" in args:
-            return _cp(args, stdout=version_num)
-        return _cp(args)
-
-    return fake_run, calls
 
 
 def _make_backup(path):
@@ -595,26 +575,30 @@ def test_dump_convert_output_option_conflicts_with_positional_output(
     assert "no such option" not in db_result.output.lower()
 
 
-@pytest.mark.parametrize(
-    "version_num,server_major",
-    [
-        pytest.param(b"160004\n", 16, id="matching"),
-        pytest.param(b"180001\n", 18, id="mismatch"),
-    ],
-)
+@pytest.mark.parametrize("restore_fails", [False, True], ids=["matching", "mismatch"])
 def test_dump_convert_docker_test_checks_server_version(
-    tmp_path, monkeypatch, version_num, server_major
+    tmp_path, monkeypatch, restore_fails
 ):
-    """--docker-test checks the throwaway server's major against --to:
-    a matching server restores and the archive is written; a mismatch
-    fails naming both versions, produces no archive, removes the
-    container and never reaches psql -f."""
+    """--docker-test delegates the throwaway-server version check to
+    pgdump-convert: the plugin passes the staged plain SQL, the docker
+    mode, image, container database and ``expected_major`` target, and
+    publishes the archive only when the converter succeeds. A converter
+    failure naming both versions produces no archive."""
     src = tmp_path / "backup.zip"
     _make_backup(src)
     out = tmp_path / "out.zip"
-    fake_run, calls = _fake_docker_with_server(version_num)
-    monkeypatch.setattr(pgc, "_run", fake_run)
-    monkeypatch.setattr(pgc.shutil, "which", lambda name: "/usr/bin/docker")
+    real_convert = pgc.convert
+    calls = []
+
+    def verify(sql_path, output, *, docker, image, db_name, expected_major, **kwargs):
+        # The converter receives the staged plain SQL, not the zip.
+        assert b"CREATE TABLE" in Path(sql_path).read_bytes()
+        calls.append((docker, image, db_name, expected_major))
+        if restore_fails:
+            raise click.ClickException("Expected PostgreSQL 16, got PostgreSQL 18")
+        return real_convert(sql_path, output)
+
+    monkeypatch.setattr(pgc, "convert", verify)
 
     result = CliRunner().invoke(
         dump_convert,
@@ -629,17 +613,14 @@ def test_dump_convert_docker_test_checks_server_version(
         ],
     )
 
-    if server_major == 16:
-        assert result.exit_code == 0, result.output
-        assert zipfile.is_zipfile(out)
-        assert any("psql" in c and "-f" in c for c in calls)
-    else:
+    assert calls == [("test", "custom:16", "odoo", 16)]
+    if restore_fails:
         assert result.exit_code != 0
         assert "18" in result.output and "16" in result.output
         assert not out.exists()
-        assert not any("psql" in c and "-f" in c for c in calls)
-    # The throwaway container is removed either way.
-    assert any(c and c[0] == "rm" for c in calls)
+    else:
+        assert result.exit_code == 0, result.output
+        assert zipfile.is_zipfile(out)
 
 
 # --- review follow-up --------------------------------------------------------
@@ -683,9 +664,14 @@ def test_dump_convert_output_needs_hardlinkable_filesystem(tmp_path, monkeypatch
     src = tmp_path / "dump.sql"
     src.write_bytes(_PASSTHROUGH_SQL)
     out = tmp_path / "out.zip"
-    fake_run, calls = _fake_docker_with_server(b"160004\n")
-    monkeypatch.setattr(pgc, "_run", fake_run)
-    monkeypatch.setattr(pgc.shutil, "which", lambda name: "/usr/bin/docker")
+    real_convert = pgc.convert
+    calls = []
+
+    def convert(sql_path, output, *, expected_major=None, **kwargs):
+        calls.append(expected_major)
+        return real_convert(sql_path, output)
+
+    monkeypatch.setattr(pgc, "convert", convert)
 
     def no_hardlink(*args, **kwargs):
         raise OSError(errno.EOPNOTSUPP, "Operation not supported")
@@ -699,7 +685,8 @@ def test_dump_convert_output_needs_hardlinkable_filesystem(tmp_path, monkeypatch
     assert result.exit_code != 0
     assert "hard link" in result.output
     assert "stdout" in result.output
-    assert not calls  # the check runs before Docker is even started
+    # The publish check runs before the converter — and its Docker work.
+    assert not calls
     assert not out.exists()
 
     forced = CliRunner().invoke(
@@ -718,26 +705,16 @@ def test_dump_convert_preserves_output_created_during_conversion(tmp_path, monke
     _make_backup(src)
     out = tmp_path / "out.zip"
     sentinel = b"SENTINEL-CREATED-DURING-CONVERSION"
-    fake_run, _calls = _fake_docker_with_server(b"160004\n")
+    real_convert = pgc.convert
 
-    def racing_fake(args, **kwargs):
-        result = fake_run(args, **kwargs)
-        if (
-            kwargs.get("stdout") is not None
-            and hasattr(kwargs["stdout"], "write")
-            and "psql" in args
-            and "-f" in args
-        ):
-            # Another process wins the race while the restore runs.
-            out.write_bytes(sentinel)
-        return result
+    def convert(sql_path, output, **kwargs):
+        real_convert(sql_path, output, **kwargs)
+        # Another process wins the race while the conversion runs.
+        out.write_bytes(sentinel)
 
-    monkeypatch.setattr(pgc, "_run", racing_fake)
-    monkeypatch.setattr(pgc.shutil, "which", lambda name: "/usr/bin/docker")
+    monkeypatch.setattr(pgc, "convert", convert)
 
-    result = CliRunner().invoke(
-        dump_convert, [str(src), str(out), "--to", "16", "--docker-test"]
-    )
+    result = CliRunner().invoke(dump_convert, [str(src), str(out), "--to", "16"])
 
     assert result.exit_code != 0
     assert "--force" in result.output
