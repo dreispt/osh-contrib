@@ -27,8 +27,9 @@ databases through the osh runtime. Gaps addressed:
 Command surface:
 
 ```
-osh db dump-convert [INPUT] [OUTPUT] [--to 16] [--image IMAGE]
-                    [--container-db NAME] [--from-db NAME] [--filestore]
+osh db dump-convert [INPUT] [OUTPUT] [--to MAJOR] [--output PATH]
+                    [--force] [--image IMAGE] [--container-db NAME]
+                    [--from-db NAME] [--filestore]
                     [--docker-test|--docker-import] [--dry-run]
                     [--allow-restore-errors]
 ```
@@ -56,20 +57,24 @@ Input file handling:
 
 - Zip input (`zipfile.is_zipfile`): unchanged — extract `dump.sql`,
   `manifest.json`, `filestore/`.
-- Non-zip input: treated as a plain SQL dump. It becomes `dump.sql`
-  verbatim; no manifest/filestore. If the file starts with the custom
-  format magic `PGDMP`, fail with a clear error — checked before
-  `--dry-run` returns so the error surfaces in both modes.
+- Non-zip input: treated as a plain SQL dump — gzip-compressed input
+  is detected by magic bytes and decompressed first (also for stdin;
+  a corrupt gzip stream fails). After filtering, it becomes `dump.sql`;
+  no manifest or filestore is added. If the (decompressed) content
+  starts with the custom format magic `PGDMP`, fail with a clear error
+  pointing at `osh db backup --format zip|sql` — checked during a real
+  run, not `--dry-run`.
 
 DB export (`convert_db`):
 
 - `pg_dump -Fp --no-owner -d <db>` run via `osh.db.run_in_runtime`,
   streamed to `work/dump.sql` — same format Odoo's `dump.sql` uses.
 - Missing database → `db_exists` check, clean `ClickException`.
-- `--filestore`: copy `filestore_path(base, db)` into `work/filestore/`
-  when it is a host-readable directory; otherwise warn and continue
-  without it (Docker/Kiri runtimes keep the filestore inside the
-  container — document the limitation).
+- `--filestore`: export the filestore through the runtime's
+  `osh.db.export_filestore` into `work/filestore/` — works for both
+  database source forms and for container runtimes (the exporter
+  streams a tar out of the runtime). Explicitly requested but
+  unavailable → fail without producing an archive.
 - `manifest.json` is synthesized:
   `{"odoo_dump": "1", "db_name": <src>, "modules": {name: latest_version
 for installed modules}}` — modules queried via `psql_rows` on
@@ -82,8 +87,15 @@ for installed modules}}` — modules queried via `psql_rows` on
 
 Output naming:
 
-- File input, no `OUTPUT`: `<input-stem>-pg<to>.zip` (unchanged).
-- DB mode, no `OUTPUT`: `<db>-pg<to>.zip` in the current directory.
+- File input, no `OUTPUT`/`--output`: `<input-stem>-pg<to>.zip`
+  (a `.sql.gz` suffix is stripped first, so `dump.sql.gz` →
+  `dump-pg16.zip`); DB mode: `<db>-pg<to>.zip` in the current
+  directory. `-` as output sends only ZIP bytes to stdout.
+  `--output PATH` is an alternative spelling of the positional
+  OUTPUT — specifying both is a usage error. An existing output is
+  refused unless `--force`; the archive is built next to the
+  destination and published atomically (hard-link, or rename with
+  `--force`), so a file created during conversion is not clobbered.
 
 `--db` is renamed `--container-db` (it names the scratch DB inside the
 throwaway container, not the source) — clearer next to `--from-db`.
@@ -97,7 +109,51 @@ Compatibility notes:
 - PG18 → PG16 conversion path: PG18 `dump.sql` (or live DB) →
   `pgdump_convert` filter rules → Odoo.zip. `--docker-test` /
   `--docker-import` optionally restore the converted SQL into a
-  throwaway `postgres:<to>` container (verify / leave running).
+  throwaway `postgres:<to>` container after checking the running
+  server's major against `--to` (verify / leave running).
+
+## CLI reliability follow-up (2026-12-13)
+
+This supersedes the earlier host-only filestore and output behavior.
+
+- `--output PATH` works with each source, including the implicit project DB.
+  Existing positionals remain valid; specifying the output twice is a usage
+  error. `-` as output sends only ZIP bytes to stdout.
+- Refuse an existing output unless `--force` is set. Build the ZIP next to
+  the destination and publish it atomically, without clobbering a file
+  created during conversion unless `--force` was set.
+- Accept gzip-compressed plain SQL by content, including stdin. Fail on
+  corrupt gzip. Custom-format dumps remain unsupported; point users to
+  `osh db backup --format zip` or `--format sql`.
+- `--filestore` works for both database source modes via Osh's runtime
+  exporter. If explicitly requested but unavailable, fail without producing
+  an archive. ZIP sources retain their existing filestore.
+- `--to` is an integer PostgreSQL major (10 or later). Dry-run reports it.
+  It labels the intended target; it does not select filter rules. Docker
+  options verify SQL only. When testing/importing, read the running
+  server's major before restoring and reject a mismatch. `--image`,
+  `--container-db` and `--allow-restore-errors` require a Docker mode.
+
+### Review follow-up
+
+- Decompress one gzip layer. Reject a remaining gzip stream and a
+  PostgreSQL tar-format dump before publishing an Odoo ZIP.
+- For file output without `--force`, check hard-link support on the
+  destination filesystem before staging input, dumping SQL, or running
+  Docker. If unsupported, direct the user to another filesystem or stdout.
+  The final publication still refuses a concurrently created destination.
+- Docker's strict restore uses psql's exit status, not log text.
+  Publish the standalone `expected_major` API and strict-restore change
+  before releasing the plugin. With an older installed dependency, fail
+  early in Docker mode with an upgrade command; conversion without Docker
+  continues to work. Dry-run does not require the dependency.
+- File and database conversion share scratch-directory and publication
+  preflight setup. Source staging stays separate. Preserve the older
+  converter guard and the final race-safe publication check.
+- A ZIP may omit `manifest.json`. If present, it must contain a UTF-8
+  JSON object. Reject malformed or non-object manifests during input
+  staging, before extracting the filestore or converting SQL. Name the
+  input archive in the error.
 
 ### Future Osh dependency cleanup
 
@@ -116,8 +172,10 @@ Compatibility notes:
   ("unsupported version in file header"), which is exactly the
   downgrade case this command exists for. Plain SQL is the only format
   both directions tolerate.
-- **Bundle filestore via `docker cp` for container runtimes** — deferred:
-  needs per-runtime plumbing; warn-and-skip ships first.
+- **Bundle filestore via `docker cp` for container runtimes** —
+  superseded: `osh.db.export_filestore` streams the filestore out of
+  any runtime, so `--filestore` works for container runtimes and fails
+  when unavailable instead of warn-and-skip.
 - **Require `--from-db` explicitly (no implicit project DB)** — rejected:
   "convert my project DB" is the dominant use case; implicit keeps the
   command to one word.
@@ -134,3 +192,4 @@ Compatibility notes:
 - [x] README + this spec updated; tests green; pre-commit clean
 - [x] Delegate SQL conversion to `pgdump-convert` package; plugin owns
       zip/manifest/filestore; `--docker-test`/`--docker-import` pass-through
+- [x] Implement and verify the CLI reliability follow-up.
