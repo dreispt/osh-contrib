@@ -12,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
 
     services:
       postgres:
@@ -45,7 +45,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y postgresql-client
 
       - name: Install package and test dependencies
-        run: pip install -e ".[tests]" "osh @ git+https://github.com/dreispt/osh.git@master" "pgdump-convert @ git+https://github.com/OdooEssentials/pgdump-convert.git"
+        run: pip install -e ".[tests]" "osh @ git+https://github.com/dreispt/osh.git@v2.1.1" "pgdump-convert @ git+https://github.com/OdooEssentials/pgdump-convert.git"
 
       - name: Run tests
         run: ./run_tests.sh -q

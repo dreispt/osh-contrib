@@ -16,37 +16,45 @@ class DbDumpConvert(CommandHandler):
 
     Rewrites the dump's SQL for the target PostgreSQL version (via the
     ``pgdump-convert`` package) and repacks it as an Odoo-format zip
-    backup (``dump.sql`` + ``filestore/`` + ``manifest.json``) that
-    Odoo.sh and ``osh db restore`` accept. ``--docker-test`` /
-    ``--docker-import`` optionally load the converted SQL into a
-    throwaway ``postgres:<version>`` container to prove it restores.
+    backup (``dump.sql`` plus optional ``filestore/`` and
+    ``manifest.json``) that Odoo.sh and ``osh db restore`` accept.
 
-    The source can be a backup zip, a plain ``pg_dump -Fp`` .sql file,
-    stdin (``-``), or a database: pass ``--from-db NAME``, or run inside
-    an osh project with no file argument to export the project's
-    database. ``-`` as OUTPUT writes the zip to stdout.
+    The source can be a backup zip, a plain ``pg_dump -Fp`` .sql file
+    (plain or gzip-compressed), stdin (``-``), or a database: pass
+    ``--from-db NAME``, or run inside an osh project with no file
+    argument to export the project's database. ``--output PATH`` (or
+    ``-`` for stdout) picks the destination; without it the name derives
+    from the source. By default the result is not validated against a
+    server; ``--docker-test`` / ``--docker-import`` optionally load the
+    converted SQL into a throwaway ``postgres:<major>`` container —
+    SQL only, the filestore is not exercised there.
 
     \b
-      osh db dump-convert backup.zip
-      osh db dump-convert dump.sql backup-pg16.zip --to 16
-      osh db dump-convert --docker-test backup.zip
-      osh db dump-convert --from-db minha-vinha --filestore
-      osh db dump-convert                       # project's database
+      osh db backup db://mydb ./backup.zip --format zip
+      osh db dump-convert backup.zip --to 16 --output backup-pg16.zip
+      osh db restore backup-pg16.zip    # in the target project; restore
+                                       # defaults to the branch database
+
+    ``--filestore`` bundles the project filestore for either database
+    source (``--from-db`` or the implicit project database) and fails
+    when the runtime cannot provide one.
     """
 
     _cli_name = "db.dump-convert"
 
     input = None
     output = None
-    to = "16"
+    output_path = None
+    to = 16
     image = None
-    db_name = "odoo"
+    db_name = None
     from_db = None
     filestore = False
     docker_test = False
     docker_import = False
     dry_run = False
     allow_restore_errors = False
+    force = False
 
     @click.argument(
         "input",
@@ -60,9 +68,10 @@ class DbDumpConvert(CommandHandler):
     )
     @click.option(
         "--to",
-        default="16",
-        metavar="VERSION",
-        help="Target PostgreSQL major version (default: 16).",
+        default=16,
+        type=click.IntRange(min=10),
+        metavar="MAJOR",
+        help="Intended PostgreSQL major version (default: 16).",
     )
     @click.option(
         "--image",
@@ -73,7 +82,7 @@ class DbDumpConvert(CommandHandler):
     @click.option(
         "--container-db",
         "db_name",
-        default="odoo",
+        default=None,
         help="Database name inside the throwaway container (default: odoo).",
     )
     @click.option(
@@ -90,8 +99,8 @@ class DbDumpConvert(CommandHandler):
         "--filestore",
         is_flag=True,
         help=(
-            "With a database source, also bundle the project's filestore "
-            "into the zip (host-accessible runtimes only)."
+            "Include the database filestore via the project runtime. "
+            "Fail if it cannot be exported."
         ),
     )
     @click.option(
@@ -120,9 +129,21 @@ class DbDumpConvert(CommandHandler):
         "--allow-restore-errors",
         is_flag=True,
         help=(
-            "Continue even if the in-container restore reports SQL errors "
-            "(default: fail fast, since the dump may be incomplete)."
+            "Continue past SQL statement errors in Docker "
+            "(default: stop at the first error)."
         ),
+    )
+    @click.option(
+        "--output",
+        "output_path",
+        type=click.Path(dir_okay=False),
+        metavar="PATH",
+        help="Write the converted ZIP to PATH (use - for stdout).",
+    )
+    @click.option(
+        "--force",
+        is_flag=True,
+        help="Replace an existing output file.",
     )
     def run(self):
         if self.docker_test and self.docker_import:
@@ -132,86 +153,83 @@ class DbDumpConvert(CommandHandler):
         docker = (
             "test" if self.docker_test else "import" if self.docker_import else None
         )
+        if not docker and (
+            self.image is not None
+            or self.db_name is not None
+            or self.allow_restore_errors
+        ):
+            raise click.UsageError(
+                "--image, --container-db and --allow-restore-errors require "
+                "--docker-test or --docker-import"
+            )
         base = find_project_root()
-        if self.from_db:
+        src = None if self.from_db else self.input
+        from_db = self.from_db
+        positional_output = self.output
+        if from_db:
             # No input is read, so the first positional is the OUTPUT.
             if self.output is not None:
                 raise click.UsageError("with --from-db only one output path is allowed")
-            src = None
-            from_db = self.from_db
+            positional_output = self.input
             if base is None:
                 raise click.ClickException(
                     "--from-db requires an osh project (run 'osh init' "
                     "first or cd into the project)."
                 )
-            output = (
-                Path(self.input)
-                if self.input
-                else Path.cwd() / f"{from_db}-pg{self.to}.zip"
+        elif src is None:
+            if base is None:
+                raise click.ClickException(
+                    "Nothing to convert: pass a backup file or "
+                    "--from-db NAME, or run inside an osh project to "
+                    "export its database."
+                )
+            from_db = resolve_db_name(base, verbose=False)
+            if not from_db:
+                raise click.ClickException(
+                    "Could not resolve this project's database; pass "
+                    "--from-db NAME explicitly."
+                )
+        elif src != "-" and not Path(src).is_file():
+            raise click.ClickException(f"{src} is not a file")
+        if self.filestore and from_db is None:
+            raise click.UsageError(
+                "--filestore only applies to a database source "
+                "(--from-db or the project's database)"
             )
-        else:
-            src = self.input if self.input else None
-            if self.filestore:
-                raise click.UsageError(
-                    "--filestore only applies to a database source "
-                    "(--from-db or the project's database)"
-                )
-            if src is not None and src != "-" and not Path(src).is_file():
-                raise click.ClickException(f"{src} is not a file")
-            from_db = None
-            if src == "-":
-                # stdin → the zip goes to stdout unless OUTPUT is given.
-                output = self.output or "-"
-            elif src is None:
-                if base is None:
-                    raise click.ClickException(
-                        "Nothing to convert: pass a backup file or "
-                        "--from-db NAME, or run inside an osh project to "
-                        "export its database."
-                    )
-                from_db = resolve_db_name(base, verbose=False)
-                if not from_db:
-                    raise click.ClickException(
-                        "Could not resolve this project's database; pass "
-                        "--from-db NAME explicitly."
-                    )
-                output = (
-                    Path(self.output)
-                    if self.output
-                    else Path.cwd() / f"{from_db}-pg{self.to}.zip"
-                )
+        if positional_output is not None and self.output_path is not None:
+            raise click.UsageError(
+                "Specify the output only once (positional OUTPUT or --output)."
+            )
+        output = self.output_path or positional_output
+        if output is None:
+            if from_db is not None:
+                output = Path.cwd() / f"{from_db}-pg{self.to}.zip"
+            elif src == "-":
+                output = "-"
             else:
-                src_path = Path(src)
-                output = (
-                    Path(self.output)
-                    if self.output
-                    else src_path.with_name(f"{src_path.stem}-pg{self.to}.zip")
-                )
+                path = Path(src)
+                stem = path.name[:-7] if path.name.endswith(".sql.gz") else path.stem
+                output = path.with_name(f"{stem}-pg{self.to}.zip")
+        options = dict(
+            image=self.image or f"postgres:{self.to}",
+            db_name=self.db_name or "odoo",
+            docker=docker,
+            target_version=self.to,
+            dry_run=self.dry_run,
+            allow_restore_errors=self.allow_restore_errors,
+            force=self.force,
+        )
         if from_db is not None:
             core.convert_db(
                 self.ctx,
                 base,
                 from_db,
                 output,
-                image=self.image or f"postgres:{self.to}",
-                db_name=self.db_name,
                 include_filestore=self.filestore,
-                docker=docker,
-                target_version=self.to,
-                dry_run=self.dry_run,
-                allow_restore_errors=self.allow_restore_errors,
+                **options,
             )
         else:
-            core.convert(
-                src,
-                output,
-                image=self.image or f"postgres:{self.to}",
-                db_name=self.db_name,
-                docker=docker,
-                target_version=self.to,
-                dry_run=self.dry_run,
-                allow_restore_errors=self.allow_restore_errors,
-            )
+            core.convert(src, output, **options)
 
 
 dump_convert = handler_command("dump-convert", DbDumpConvert)
